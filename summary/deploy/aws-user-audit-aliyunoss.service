@@ -1,0 +1,15 @@
+[Unit]
+Description=AWS audit summary: read Aliyun OSS reports, build per-account PDF, send one email
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/usr/local/aws-user-audit-aliyunoss
+ExecStart=/usr/local/aws-user-audit-aliyunoss/.venv/bin/python /usr/local/aws-user-audit-aliyunoss/run_scheduled.py --config /usr/local/aws-user-audit-aliyunoss/config.json
+TimeoutStartSec=1h
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true

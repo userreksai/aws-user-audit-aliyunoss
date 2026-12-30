@@ -1,0 +1,90 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Daily CloudTrail audit collector writing one report per day to Aliyun OSS
+# 由 deploy.py 使用。阿里云 AccessKey 不经过本模板：deploy.py 直接写入 Secrets Manager，这里只引用 ARN。
+Parameters:
+  OssRegion: {Type: String}
+  OssBucket: {Type: String}
+  OssPrefix: {Type: String}
+  OssEndpoint: {Type: String, Default: ""}
+  AccountTag: {Type: String, Default: ""}
+  OssSecretArn: {Type: String}
+  ScheduleTime: {Type: String, AllowedPattern: "cron\\(\\d{1,2} \\d{1,2} \\* \\* \\? \\*\\)"}
+Resources:
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/aws-user-audit-aliyunoss
+      RetentionInDays: 30
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}
+      Policies:
+        - PolicyName: CollectAuditEvents
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["cloudtrail:LookupEvents", "ec2:DescribeRegions"]
+                Resource: "*"
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref OssSecretArn
+              - Effect: Allow
+                Action: ["logs:CreateLogStream", "logs:PutLogEvents"]
+                Resource: !GetAtt LogGroup.Arn
+  Collector:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: aws-user-audit-aliyunoss
+      Description: Collect CloudTrail management events and write the daily report to Aliyun OSS
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: lambda_function.lambda_handler
+      MemorySize: 1024
+      Timeout: 900
+      Role: !GetAtt ExecutionRole.Arn
+      LoggingConfig: {LogGroup: !Ref LogGroup}
+      Environment:
+        Variables:
+          ACCOUNT_ID: !Ref AWS::AccountId
+          ACCOUNT_TAG: !Ref AccountTag
+          OSS_REGION: !Ref OssRegion
+          OSS_BUCKET: !Ref OssBucket
+          OSS_PREFIX: !Ref OssPrefix
+          OSS_ENDPOINT: !Ref OssEndpoint
+          OSS_SECRET_ARN: !Ref OssSecretArn
+      Code:
+        # 占位代码，不要修改；栈完成后 deploy.py 立即上传真正的程序包。
+        ZipFile: "raise RuntimeError('run deploy.py to upload the code')"
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}
+      Policies:
+        - PolicyName: InvokeCollector
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: "lambda:InvokeFunction", Resource: !GetAtt Collector.Arn}
+  DailySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: aws-user-audit-aliyunoss-daily
+      ScheduleExpression: !Ref ScheduleTime
+      ScheduleExpressionTimezone: Asia/Shanghai
+      FlexibleTimeWindow: {Mode: "OFF"}
+      Target:
+        Arn: !GetAtt Collector.Arn
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: "{}"
+        RetryPolicy: {MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 3}
