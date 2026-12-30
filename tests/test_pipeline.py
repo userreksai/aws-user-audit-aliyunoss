@@ -420,7 +420,7 @@ class DeployTests(unittest.TestCase):
         from botocore.exceptions import ClientError
         self.error = lambda code, text="": ClientError({"Error": {"Code": code, "Message": text}}, "Op")
         self.cf, self.sm, self.fn, sts = (mock.Mock() for _ in range(4))
-        sts.get_caller_identity.return_value = {"Account": A}
+        sts.get_caller_identity.return_value = {"Account": A, "Arn": f"arn:aws:iam::{A}:user/deployer"}
         self.sm.create_secret.return_value = {"ARN": self.ARN}
         self.fn.invoke.side_effect = lambda **_: {"Payload": io.BytesIO(json.dumps(self.reply).encode()), **self.flags}
         self.reply, self.flags = {"ok": True, "key": "k"}, {}
@@ -482,6 +482,14 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(code, 1)
         code, out, _ = self.deploy("--oss-endpoint", "oss-cn-hongkong-internal.aliyuncs.com", *self.ARGS)
         self.assertEqual(code, 1)
+
+    def test_access_denied_points_to_deploy_policy(self):
+        self.cf.describe_stacks.side_effect = None
+        with mock.patch.object(deploy, "find_stack", side_effect=self.error("AccessDenied")):
+            code, out, prompt = self.deploy(*self.ARGS)
+        self.assertEqual(code, 1)
+        self.assertIn("iam-deploy-policy.json", out)
+        prompt.assert_not_called()
 
     def test_check_never_changes_anything(self):
         code, _, prompt = self.deploy("--check")

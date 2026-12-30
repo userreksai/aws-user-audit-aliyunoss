@@ -47,6 +47,8 @@ d=$(mktemp -d) && git clone -q --depth 1 https://github.com/userreksai/aws-user-
 
 依次输入 OSS 地域 ID、桶名、账号标签，**看到隐藏输入提示后**再粘贴 AccessKey ID 和 Secret。部署结束时脚本会上传一个 `_check.json`，确认密钥、桶和网络可用。
 
+执行部署的身份需要管理员权限，或由管理员附加 [`iam-deploy-policy.json`](iam-deploy-policy.json)（创建为客户管理型策略）。该策略能创建 IAM 角色并交给 Lambda 使用，实际能力接近管理员，建议部署完成后移除。
+
 其他用法（接在 `python3 "$d/deploy.py"` 后面）：
 
 | 参数 | 作用 |

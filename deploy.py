@@ -180,8 +180,9 @@ def describe(stack, secret, account, region):
 
 def run(session, args):
     region = args.region
-    account = session.client("sts", region_name=region).get_caller_identity()["Account"]
-    print(f"AWS 账号 {account}，部署区域 {region}")
+    identity = session.client("sts", region_name=region).get_caller_identity()
+    account = identity["Account"]
+    print(f"AWS 账号 {account}，部署区域 {region}\n当前身份 {identity['Arn']}")
     cf = session.client("cloudformation", region_name=region)
     sm = session.client("secretsmanager", region_name=region)
     # 采集最长 15 分钟：等待同步返回，且不自动重试，避免重复执行。
@@ -256,6 +257,8 @@ def main(argv=None):
         # 不打印原始请求，其中可能包含参数。
         print(f"AWS {error.operation_name} 失败（{error.response['Error']['Code']}），请核对当前身份的权限。",
               file=sys.stderr)
+        if error.response["Error"]["Code"] in ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation"):
+            print("请换用管理员身份，或由管理员给当前身份附加仓库中的 iam-deploy-policy.json 后重试。", file=sys.stderr)
     except (BotoCoreError, WaiterError) as error:
         print(f"AWS SDK 错误（{type(error).__name__}），请检查登录状态和网络。", file=sys.stderr)
     except KeyboardInterrupt:
