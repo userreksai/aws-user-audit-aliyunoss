@@ -481,8 +481,9 @@ class DeployTests(unittest.TestCase):
         return code, out, prompt
 
     def test_first_deploy_keeps_key_only_in_secrets_manager(self):
-        code, out, _ = self.deploy(*self.ARGS)
+        code, out, _ = self.deploy("--region", "ap-east-1", *self.ARGS)
         self.assertEqual(code, 0, out)
+        self.assertIn(f"python3 {ROOT / 'deploy.py'} --region ap-east-1 --run", out)
         self.assertEqual(json.loads(self.sm.create_secret.call_args.kwargs["SecretString"]),
                          {"access_key_id": KEY_ID, "access_key_secret": KEY_SECRET})
         elsewhere = out + str(self.cf.mock_calls) + str(self.fn.mock_calls)

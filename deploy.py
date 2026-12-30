@@ -13,6 +13,7 @@ import getpass
 import json
 from pathlib import Path
 import re
+import shlex
 import sys
 import tempfile
 import warnings
@@ -60,6 +61,11 @@ def find_secret(sm):
     if secret and secret.get("DeletedDate"):
         raise Problem(f"密钥 {SECRET} 正在等待删除，请先在 Secrets Manager 中恢复，或等删除完成后重试。")
     return secret
+
+
+def rerun(region, options):
+    """可直接复制执行的完整命令。"""
+    return f"python3 {shlex.quote(str(Path(__file__).resolve()))} --region {region} {options}"
 
 
 def ask(label, default=""):
@@ -191,13 +197,13 @@ def run(session, args):
     stack, secret = find_stack(cf), find_secret(sm)
     if args.check:
         if not stack:
-            print("尚未部署。")
+            print(f"{region} 尚未部署；如果部署在其他区域，请用 --region 指定。")
             return 2
         describe(stack, secret, account, region)
         return 0 if secret and stack["StackStatus"] in READY else 1
     if args.run:
         if not stack:
-            raise Problem("尚未部署，请先运行 deploy.py。")
+            raise Problem(f"{region} 尚未部署；如果部署在其他区域，请用 --region 指定。")
         print("开始采集，可能需要几分钟，请不要关闭窗口 ...", flush=True)
         result = invoke(functions, {"date": args.date} if args.date else {})
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -219,17 +225,16 @@ def run(session, args):
     result = invoke(functions, {"check": True})
     print(f"阿里云密钥所属用户：{result.get('identity')}")
     if not result.get("ok"):
-        command = f"python3 {Path(__file__).resolve()} --region {region}"
         actual = re.fullmatch(r"oss-([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com", result.get("endpoint") or "")
         if actual and actual.group(1) != settings["OssRegion"]:
             raise Problem(f"资源已部署，但 OSS 地域填错了：桶 {settings['OssBucket']} 在 {actual.group(1)}，"
-                          f"当前填写的是 {settings['OssRegion']}。\n请执行：{command} --oss-region {actual.group(1)}")
+                          f"当前填写的是 {settings['OssRegion']}。\n请执行：{rerun(region, '--oss-region ' + actual.group(1))}")
         raise Problem(f"资源已部署，但写入 OSS 测试未通过。\n{result.get('error')}\n"
                       f"目标：oss://{settings['OssBucket']}/{result.get('key')}，地域 {settings['OssRegion']}\n"
-                      f"换密钥：{command} --rotate-key\n改地域：{command} --oss-region <地域ID>")
+                      f"换密钥：{rerun(region, '--rotate-key')}\n改地域：{rerun(region, '--oss-region 地域ID')}")
     print(f"写入 OSS 成功：{result['key']}")
     describe(find_stack(cf), True, account, region)
-    print("部署完成。运行 python3 deploy.py --run 可以立即采集一次。")
+    print(f"部署完成。立即采集一次，请执行：\n{rerun(region, '--run')}")
     return 0
 
 
