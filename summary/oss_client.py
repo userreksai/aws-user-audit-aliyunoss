@@ -1,8 +1,8 @@
 """阿里云 OSS 最小客户端，仅使用 Python 标准库（V4 签名，只有上传和下载单个文件）。
 
 Lambda 采集端与汇总端各带一份相同副本（tests 会校验一致）。
-错误信息只包含 HTTP 状态、OSS 错误码和 RequestId，不包含 AccessKey 或 OSS 返回的原文
-（签名错误时 OSS 会在原文中回显 AccessKey ID）。
+错误信息只包含 OSS 返回内容中列入白名单的字段（见 _FIELDS），并抹去 AccessKey；
+不输出返回原文，因为签名错误时 OSS 会回显 AccessKey ID 和待签名内容。
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import html
 import http.client
 import re
 import time
@@ -21,11 +22,42 @@ ALGORITHM = "OSS4-HMAC-SHA256"
 _UNSIGNED = "UNSIGNED-PAYLOAD"
 
 
+# 有助于区分 403 原因的返回字段；RAM 拒绝时后五项由 OSS 放在 AccessDeniedDetail 中。
+_FIELDS = {"Message": "OSS 说明", "EC": "EC", "Endpoint": "桶的正确 Endpoint", "AuthAction": "被拒绝的操作",
+           "AuthPrincipalOwnerId": "密钥所属主账号", "AuthPrincipalDisplayName": "RAM 用户 UID",
+           "NoPermissionType": "拒绝类型", "PolicyType": "策略类型"}
+
+
+def _hint(code, details):
+    message = details.get("Message", "").lower()
+    if "specified endpoint" in message or code == "PermanentRedirect":
+        return "桶不在所填写的地域，请按上面的正确 Endpoint 修改 OSS 地域"
+    if "bucket policy" in message:
+        return "被桶的 Bucket Policy 拒绝，请检查其中的 Deny 规则或 IP 限制"
+    if code == "InvalidAccessKeyId":
+        return "AccessKey 不存在或已禁用"
+    if code == "SignatureDoesNotMatch":
+        return "AccessKey Secret 不正确"
+    if details.get("NoPermissionType") == "ExplicitDeny":
+        return "被某条 Deny 策略明确拒绝，再加允许权限也不会生效"
+    if code in ("AccessDenied", "BucketNotBelongTo"):
+        return ("请确认权限加在了这个密钥所属的 RAM 用户上、资源包含“桶名/*”，"
+                "并且桶与该用户属于同一个阿里云主账号")
+    return ""
+
+
 class OssError(RuntimeError):
-    def __init__(self, action, status=0, code="", request_id=""):
+    def __init__(self, action, status=0, code="", request_id="", details=None):
         self.action, self.status, self.code, self.request_id = action, status, code, request_id
+        self.details = details or {}
         text = f"OSS {action}失败：HTTP {status or '-'} {code}".rstrip()
-        super().__init__(text + (f"（RequestId {request_id}）" if request_id else ""))
+        if request_id:
+            text += f"（RequestId {request_id}）"
+        for name, label in _FIELDS.items():
+            if self.details.get(name):
+                text += f"；{label}：{self.details[name]}"
+        hint = _hint(code, self.details)
+        super().__init__(text + (f"。建议：{hint}" if hint else ""))
 
 
 def validate_target(region, bucket, prefix, endpoint=""):
@@ -86,6 +118,17 @@ class OssClient:
         self._open = opener or urllib.request.build_opener(_NoRedirect()).open
         self._sleep, self._timeout, self._attempts = sleep, timeout, max_attempts
 
+    def _details(self, raw):
+        details = {}
+        for name in _FIELDS:
+            found = re.search(rf"<{name}>([^<]{{1,500}})</{name}>", raw)
+            if found:
+                text = " ".join(html.unescape(found.group(1)).split())
+                for secret in (self._id, self._secret):
+                    text = text.replace(secret, "[已隐藏]")
+                details[name] = re.sub(r"LTAI[A-Za-z0-9]+", "[已隐藏]", text)[:300]
+        return details
+
     def _call(self, method, key, action, body=None, headers=None):
         url = f"https://{self.host}/{urllib.parse.quote(key, safe='/')}"
         error = None
@@ -110,7 +153,7 @@ class OssClient:
                 code = re.search(r"<Code>([A-Za-z0-9.]{1,80})</Code>", raw)
                 request_id = re.search(r"<RequestId>([A-Za-z0-9-]{1,80})</RequestId>", raw)
                 error = OssError(action, exc.code, code.group(1) if code else "",
-                                 request_id.group(1) if request_id else "")
+                                 request_id.group(1) if request_id else "", self._details(raw))
                 if exc.code < 500 and exc.code != 429:
                     break
             except (OSError, http.client.HTTPException) as exc:

@@ -30,9 +30,10 @@ import os
 import re
 import sys
 
+from aliyun_identity import caller_identity
 import cloudtrail_collector
 import report_window
-from oss_client import OssClient, validate_target
+from oss_client import OssClient, OssError, validate_target
 from report_format import account_folder, encode_report, report_key
 
 UTC = timezone.utc
@@ -77,16 +78,19 @@ def load_settings():
     return settings
 
 
-def make_client(settings):
+def read_key(settings):
     """每次运行都重新读取密钥，轮换后立即生效；密钥不进入环境变量和日志。"""
     import boto3
     secret = boto3.client("secretsmanager").get_secret_value(SecretId=settings["secret_arn"])["SecretString"]
     try:
         value = json.loads(secret)
-        access_key_id, access_key_secret = value["access_key_id"], value["access_key_secret"]
+        return value["access_key_id"], value["access_key_secret"]
     except (ValueError, KeyError, TypeError):
         raise ValueError("Secrets Manager 中的阿里云密钥格式无效，请用 deploy.py --rotate-key 重新写入") from None
-    return OssClient(settings["oss_region"], settings["oss_bucket"], access_key_id, access_key_secret,
+
+
+def make_client(settings, key=None):
+    return OssClient(settings["oss_region"], settings["oss_bucket"], *(key or read_key(settings)),
                      endpoint=settings["oss_endpoint"])
 
 
@@ -144,16 +148,26 @@ def collect_account(settings, audit_date, start, end, *, session_factory=None):
     return report
 
 
+def check_target(settings, now, run_id):
+    """上传测试文件；失败时返回原因和密钥所属的 RAM 用户，由 deploy.py 显示，不写入日志。"""
+    key = account_folder(settings["oss_prefix"], settings["account_id"]) + "/_check.json"
+    credentials = read_key(settings)
+    result = {"ok": True, "check": True, "key": key, "identity": caller_identity(*credentials)}
+    try:
+        make_client(settings, credentials).put_object(key, json.dumps(
+            {"check": True, "written_at": now.isoformat(timespec="seconds"), "run_id": run_id}).encode())
+    except OssError as exc:
+        result.update(ok=False, error=str(exc), endpoint=exc.details.get("Endpoint", ""))
+    return result
+
+
 def lambda_handler(event, context):
     event = event if isinstance(event, dict) else {}
     settings = load_settings()
     run_id = getattr(context, "aws_request_id", "") if context is not None else ""
     now = datetime.now(UTC)
     if event.get("check") is True:
-        key = account_folder(settings["oss_prefix"], settings["account_id"]) + "/_check.json"
-        make_client(settings).put_object(key, json.dumps(
-            {"check": True, "written_at": now.isoformat(timespec="seconds"), "run_id": run_id}).encode())
-        return {"ok": True, "check": True, "key": key}
+        return check_target(settings, now, run_id)
     audit_date, start, end = report_window.report_window(event.get("date"), settings["start_time"],
                                                          settings["end_time"], now)
     if start < now - timedelta(days=90):

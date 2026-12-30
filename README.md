@@ -59,6 +59,8 @@ d=$(mktemp -d) && git clone -q --depth 1 https://github.com/userreksai/aws-user-
 | `--rotate-key` | 更换阿里云 AccessKey |
 | `--oss-bucket` / `--oss-region` / `--oss-prefix` / `--account-tag` / `--time 10:20` | 修改配置 |
 
+测试写入失败时，脚本会显示密钥实际属于哪个 RAM 用户、OSS 给出的拒绝原因和处理建议。部署在非默认区域时，每条命令都要带上相同的 `--region`。
+
 部署到一个 AWS 区域即可，Lambda 会查询该账号全部已启用区域。
 
 ### AccessKey 如何保存
@@ -66,7 +68,7 @@ d=$(mktemp -d) && git clone -q --depth 1 https://github.com/userreksai/aws-user-
 - 只在隐藏提示中输入，不出现在屏幕、命令历史、命令行参数和仓库中。
 - 直接写入 AWS Secrets Manager（`aws-user-audit-aliyunoss/oss-writer`，KMS 加密），不经过 CloudFormation 参数，也不放在 Lambda 环境变量里。
 - 只有这个 Lambda 的角色被授予读取权限。账号内的管理员仍然可以读取，这一点无法避免，所以阿里云侧权限要尽量小。
-- 日志和错误信息只包含 OSS 错误码和 RequestId。
+- 日志和错误信息会显示 OSS 返回的拒绝原因，但会抹去 AccessKey。
 - Lambda 每天读取一次密钥，这次读取会作为一条“Secrets Manager 查看”出现在审计日报里，属于正常现象。
 
 ### 创建的资源

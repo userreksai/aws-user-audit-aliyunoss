@@ -17,6 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "lambda"), str(ROOT / "summary")]
 
+import aliyun_identity  # noqa: E402
 import cloudtrail_collector  # noqa: E402
 import lambda_function as collector  # noqa: E402
 import oss_client  # noqa: E402
@@ -219,6 +220,42 @@ class OssClientTests(unittest.TestCase):
         self.assertEqual((caught.exception.code, caught.exception.request_id), ("SignatureDoesNotMatch", "RID"))
         self.assertNotIn(KEY_ID, str(caught.exception))
 
+    def denied(self, inner, code="AccessDenied"):
+        body = f"<Error><Code>{code}</Code>{inner}<RequestId>RID</RequestId></Error>".encode()
+        client = self.client([urllib.error.HTTPError("https://x", 403, "", {}, io.BytesIO(body))])
+        with self.assertRaises(OssError) as caught:
+            client.put_object("k", b"{}")
+        return str(caught.exception)
+
+    def test_denied_reasons_are_distinguishable_and_never_leak_key(self):
+        text = self.denied("<Message>The bucket you are attempting to access must be addressed using the specified "
+                           "endpoint.</Message><Endpoint>oss-cn-hongkong.aliyuncs.com</Endpoint>")
+        self.assertIn("oss-cn-hongkong.aliyuncs.com", text)
+        self.assertIn("地域", text.split("建议")[1])
+        self.assertIn("Bucket Policy", self.denied("<Message>Access denied by bucket policy.</Message>"))
+        text = self.denied("<Message>no right</Message><AccessDeniedDetail><AuthAction>oss:PutObject</AuthAction>"
+                           "<NoPermissionType>ImplicitDeny</NoPermissionType></AccessDeniedDetail><EC>0003-00000001</EC>")
+        for part in ("oss:PutObject", "ImplicitDeny", "0003-00000001", "RAM 用户"):
+            self.assertIn(part, text)
+        text = self.denied(f"<Message>bad {KEY_ID} {KEY_SECRET} LTAIanother</Message><StringToSign>{KEY_ID}"
+                           f"</StringToSign><OSSAccessKeyId>{KEY_ID}</OSSAccessKeyId>", "SignatureDoesNotMatch")
+        for secret in (KEY_ID, KEY_SECRET, "LTAIanother"):
+            self.assertNotIn(secret, text)
+
+    def test_caller_identity(self):
+        # 期望值由阿里云官方 aliyun-python-sdk-core 用相同输入生成。
+        params = {"Action": "GetCallerIdentity", "Version": "2015-04-01", "Format": "JSON", "AccessKeyId": KEY_ID,
+                  "SignatureMethod": "HMAC-SHA1", "SignatureVersion": "1.0", "SignatureNonce": "n-1",
+                  "Timestamp": "2026-11-27T02:15:00Z"}
+        self.assertEqual(aliyun_identity.signature(params, KEY_SECRET), "YL+6IoLnJaiwIBw22mwRQLtswEU=")
+        arn = "acs:ram::1234567890123456:user/writer"
+        reply = lambda *_, **__: contextlib.closing(io.BytesIO(json.dumps({"Arn": arn}).encode()))
+        self.assertEqual(aliyun_identity.caller_identity(KEY_ID, KEY_SECRET, opener=reply), arn)
+        bad = mock.Mock(side_effect=urllib.error.HTTPError("https://x", 404, "", {}, io.BytesIO(
+            json.dumps({"Code": "InvalidAccessKeyId.NotFound", "Message": KEY_ID}).encode())))
+        self.assertEqual(aliyun_identity.caller_identity(KEY_ID, KEY_SECRET, opener=bad),
+                         "查询失败（InvalidAccessKeyId.NotFound）")
+
     def test_target_validation_and_custom_domain(self):
         self.assertEqual(oss_client.validate_target("oss-cn-hongkong", "b-1", "/a/b/")[:3], ("cn-hongkong", "b-1", "a/b"))
         client = OssClient("cn-hangzhou", "audit-bucket", KEY_ID, KEY_SECRET, endpoint="oss.example.com")
@@ -237,7 +274,9 @@ class LambdaTests(unittest.TestCase):
             def now(cls, tz=None):
                 return NOW
         with mock.patch.dict(os.environ, ENV, clear=True), mock.patch.object(collector, "datetime", Clock), \
-                mock.patch.object(collector, "make_client", lambda _: oss), \
+                mock.patch.object(collector, "make_client", lambda *_: oss), \
+                mock.patch.object(collector, "read_key", lambda _: (KEY_ID, KEY_SECRET)), \
+                mock.patch.object(collector, "caller_identity", lambda *_: "acs:ram::1:user/writer"), \
                 mock.patch.object(collector, "collect_account", collect or (lambda *a: direct_report())):
             return quiet(collector.lambda_handler, event, mock.Mock(aws_request_id="req-1"))
 
@@ -257,7 +296,11 @@ class LambdaTests(unittest.TestCase):
         oss = FakeOss()
         result = self.handle({"check": True}, oss, mock.Mock(side_effect=AssertionError))
         self.assertEqual(list(oss.objects), [f"aws-audit/{A}/_check.json"])
-        self.assertTrue(result["ok"])
+        self.assertEqual((result["ok"], result["identity"]), (True, "acs:ram::1:user/writer"))
+        oss.put_object = mock.Mock(side_effect=OssError("上传", 403, "AccessDenied", "R", {"Message": "denied"}))
+        result = self.handle({"check": True}, oss)
+        self.assertFalse(result["ok"])
+        self.assertIn("denied", result["error"])
 
     def test_settings_validation(self):
         for key, value in (("ACCOUNT_ID", "12345"), ("OSS_BUCKET", ""), ("OSS_SECRET_ARN", ""),
@@ -474,10 +517,19 @@ class DeployTests(unittest.TestCase):
         self.sm.create_secret.assert_not_called()
 
     def test_failures_are_reported(self):
-        self.flags, self.reply = {"FunctionError": "Unhandled"}, {"errorMessage": "OSS 上传失败：HTTP 403 AccessDenied"}
+        self.reply = {"ok": False, "key": "k", "identity": "acs:ram::1:user/writer", "error": "HTTP 403 AccessDenied"}
+        code, out, _ = self.deploy("--region", "ap-east-1", *self.ARGS)
+        self.assertEqual(code, 1)
+        for part in ("AccessDenied", "acs:ram::1:user/writer", "--region ap-east-1 --rotate-key"):
+            self.assertIn(part, out)
+        self.reply = {"ok": False, "key": "k", "error": "HTTP 403", "endpoint": "oss-ap-southeast-1.aliyuncs.com"}
+        code, out, _ = self.deploy("--region", "ap-east-1", *self.ARGS)
+        self.assertEqual(code, 1)
+        self.assertIn("--region ap-east-1 --oss-region ap-southeast-1", out)
+        self.flags, self.reply = {"FunctionError": "Unhandled"}, {"errorMessage": "boom"}
         code, out, _ = self.deploy(*self.ARGS)
         self.assertEqual(code, 1)
-        self.assertIn("AccessDenied", out)
+        self.assertIn("boom", out)
         code, out, _ = self.deploy(existing=self.existing("ROLLBACK_COMPLETE"), secret={"ARN": self.ARN})
         self.assertEqual(code, 1)
         code, out, _ = self.deploy("--oss-endpoint", "oss-cn-hongkong-internal.aliyuncs.com", *self.ARGS)

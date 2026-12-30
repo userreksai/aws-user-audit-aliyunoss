@@ -216,11 +216,17 @@ def run(session, args):
     deploy_stack(cf, stack, settings)
     upload_code(functions)
     print("验证阿里云密钥和网络：上传测试文件 _check.json ...", flush=True)
-    try:
-        result = invoke(functions, {"check": True})
-    except Problem as error:
-        raise Problem(f"资源已部署，但写入 OSS 测试未通过。{error}\n"
-                      "请核对桶、地域和 RAM 权限；换密钥用 --rotate-key，改桶用 --oss-bucket / --oss-region。") from None
+    result = invoke(functions, {"check": True})
+    print(f"阿里云密钥所属用户：{result.get('identity')}")
+    if not result.get("ok"):
+        command = f"python3 {Path(__file__).resolve()} --region {region}"
+        actual = re.fullmatch(r"oss-([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com", result.get("endpoint") or "")
+        if actual and actual.group(1) != settings["OssRegion"]:
+            raise Problem(f"资源已部署，但 OSS 地域填错了：桶 {settings['OssBucket']} 在 {actual.group(1)}，"
+                          f"当前填写的是 {settings['OssRegion']}。\n请执行：{command} --oss-region {actual.group(1)}")
+        raise Problem(f"资源已部署，但写入 OSS 测试未通过。\n{result.get('error')}\n"
+                      f"目标：oss://{settings['OssBucket']}/{result.get('key')}，地域 {settings['OssRegion']}\n"
+                      f"换密钥：{command} --rotate-key\n改地域：{command} --oss-region <地域ID>")
     print(f"写入 OSS 成功：{result['key']}")
     describe(find_stack(cf), True, account, region)
     print("部署完成。运行 python3 deploy.py --run 可以立即采集一次。")

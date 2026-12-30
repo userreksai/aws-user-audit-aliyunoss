@@ -21,6 +21,7 @@ FILES = (
     "report_window.py",
     "report_format.py",
     "oss_client.py",
+    "aliyun_identity.py",
 )
 
 
